@@ -88,6 +88,40 @@ fn get_wayvr_env_from_pid(pid: i32) -> anyhow::Result<ProcessWayVREnv> {
     Ok(env)
 }
 
+/// Parent PID from /proc/<pid>/stat. The process name (field 2) is in
+/// parentheses and may contain spaces, so parse after the last ')':
+/// "<pid> (<comm>) <state> <ppid> ...".
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Walks up from `pid` (itself included) and returns the launched process
+/// that it descends from, if any.
+fn find_managed_ancestor(
+    pid: u32,
+    processes: &DenseSlotMap<process::ProcessHandle, process::Process>,
+) -> Option<process::ProcessHandle> {
+    let own_pid = std::process::id();
+    let mut current = pid;
+    // depth limit guards against odd /proc contents
+    for _ in 0..32 {
+        if current <= 1 || current == own_pid {
+            return None;
+        }
+        let found = processes.iter().find_map(|(handle, process)| match process {
+            process::Process::Managed(p) if p.child.id() == current => Some(handle),
+            _ => None,
+        });
+        if found.is_some() {
+            return found;
+        }
+        current = parent_pid(current)?;
+    }
+    None
+}
+
 impl WayVRCompositor {
     pub fn new(
         state: comp::Application,
@@ -152,12 +186,16 @@ impl WayVRCompositor {
 
         let credentials = client.get_credentials(&self.display.handle())?;
 
-        let process_env = get_wayvr_env_from_pid(credentials.pid)?;
+        // Unreadable env is not fatal: the process-tree match below may still work.
+        let display_auth = get_wayvr_env_from_pid(credentials.pid)
+            .map_err(|e| log::debug!("PID {}: could not read env: {e}", credentials.pid))
+            .ok()
+            .and_then(|env| env.display_auth);
 
         // Find suitable auth key from the process list
         for (handle, process) in processes.iter() {
             if let process::Process::Managed(process) = process
-                && let Some(auth_key) = &process_env.display_auth
+                && let Some(auth_key) = &display_auth
             {
                 // Find process with matching auth key
                 if process.auth_key.as_str() == auth_key {
@@ -170,6 +208,23 @@ impl WayVRCompositor {
                     return Ok(());
                 }
             }
+        }
+
+        // No auth key visible: Chromium-based apps overwrite their
+        // /proc/<pid>/environ, and Flatpak's bwrap processes show none.
+        // Fall back to the process tree: if the client or one of its parents
+        // is a process we spawned, the client belongs to it.
+        if let Some(handle) = find_managed_ancestor(credentials.pid as u32, processes) {
+            log::info!(
+                "PID {} matched to a launched app through its parent processes",
+                credentials.pid
+            );
+            self.add_client(WayVRClient {
+                client,
+                pid: credentials.pid as u32,
+                process: handle,
+            });
+            return Ok(());
         }
 
         // This is a new process which we didn't met before.

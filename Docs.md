@@ -73,5 +73,56 @@ Limits:
   1080×1440.
 - The size is a suggestion to the app (xdg-shell), and some apps pick their
   own size anyway.
+- Apps that remember being maximized (Chromium/Brave save `maximized: true`)
+  ask WayVR to maximize, which would fill the whole 2560×1440 display. For a
+  launch-sized window (`launch_sized_toplevels` in `comp.rs`) WayVR ignores
+  maximize requests until the window shows its first frame. Maximize requests
+  that arrive before the first configure are held in `early_maximize_requests`
+  and applied (or ignored) in `send_first_configure()`. After the first
+  frame, maximize works normally.
+- If the app sets its app_id after the window was created, the identity
+  change would normally apply the saved size; launch-sized windows skip that.
 - If the app is already running (e.g. Brave, then a Brave web app), the new
   window belongs to the running process, so the saved size is used.
+
+## Matching app windows to launched apps (WayVR compositor)
+
+Code: `accept_connection()` in `wayvr/src/backend/wayvr/client.rs`
+
+When an app connects to WayVR's Wayland server, WayVR works out which
+launched app it belongs to. That decides the window's launch size, icon and
+title fallback.
+
+1. **Auth key:** WayVR starts each app with `WAYVR_DISPLAY_AUTH=<key>` and
+   reads it back from `/proc/<pid>/environ` of the connecting process.
+2. **Process tree (fallback):** if no key is found, WayVR walks up the
+   connecting process's parents (`/proc/<pid>/stat`, at most 32 levels). If
+   one of them is a process WayVR started, the client belongs to that app.
+3. Otherwise the client is an **external** process (default 1920×1080 or its
+   saved size).
+
+Step 2 is needed for Chromium-based apps (Brave, Chrome, Electron), which
+overwrite their own `/proc/<pid>/environ`, and for Flatpak apps, whose
+`bwrap` sandbox processes show no environment. For a Flatpak launch,
+`flatpak run` becomes the `bwrap` process WayVR spawned, so the app is
+always below it in the tree.
+
+Side effect: a program started from a terminal that WayVR launched counts as
+part of that terminal's app (for example, it can show the terminal's icon).
+
+## Desktop entry Exec parsing (app launcher)
+
+Code: `wlx-common/src/desktop_finder.rs`
+
+Chromium-based browsers write web app shortcuts (e.g. a Brave web app) with
+single-quoted arguments:
+
+```
+Exec=flatpak 'run' '--command=brave' 'com.brave.Browser' ...
+```
+
+The Desktop Entry spec only uses double quotes, so `freedesktop-desktop-entry`
+keeps the single quotes and the launch fails (`''run'' is not a flatpak
+command`). WayVR strips one pair of single quotes wrapped around a whole
+argument, like the shell-style parsers desktop environments use. Arguments
+with a quote inside (`it's`) are left alone.

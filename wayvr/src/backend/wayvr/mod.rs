@@ -359,6 +359,8 @@ impl WvrServerState {
             viewporter,
             redraw_requests: HashSet::new(),
             no_server_decorations: HashSet::new(),
+            launch_sized_toplevels: HashSet::new(),
+            early_maximize_requests: HashSet::new(),
             pending_frame_callbacks: HashMap::new(),
             cursor_image: CursorImageStatus::default_named(),
             vr_pointer: 0,
@@ -545,6 +547,15 @@ impl WvrServerState {
                         let initial_size = saved_size.map_or(fallback_size, |size| {
                             client_size_from_overlay_size(size, ssd).clamp(min_size, max_size)
                         });
+                        if use_launch_size {
+                            // also keeps the size against an early maximize
+                            // request and a later app_id change (see comp.rs)
+                            wvr_server
+                                .manager
+                                .state
+                                .launch_sized_toplevels
+                                .insert(toplevel.xdg_toplevel().id());
+                        }
                         let initial_overlay_size = overlay_size_from_client_size(
                             [initial_size.w as u32, initial_size.h as u32],
                             ssd,
@@ -780,8 +791,18 @@ impl WvrServerState {
                         parent,
                         Some(handle),
                     );
-                    let saved_size =
-                        saved_window_size(&app.session.config, key.as_deref(), restore);
+                    // A launch-sized window keeps its launch size even when the
+                    // app sets its app_id (and so matches a saved size) late.
+                    let launch_sized = wvr_server
+                        .manager
+                        .state
+                        .launch_sized_toplevels
+                        .contains(&toplevel.xdg_toplevel().id());
+                    let saved_size = if launch_sized {
+                        None
+                    } else {
+                        saved_window_size(&app.session.config, key.as_deref(), restore)
+                    };
                     let ssd = wvr_server
                         .manager
                         .state
@@ -1083,6 +1104,23 @@ impl WvrServerState {
         {
             resource.restored();
         }
+
+        // maximize asked for before this configure (see comp.rs maximize_request)
+        let state = &self.manager.state;
+        let id = toplevel.xdg_toplevel().id();
+        if state.early_maximize_requests.contains(&id) {
+            if state.launch_sized_toplevels.contains(&id) {
+                log::debug!("{id:?}: ignoring early maximize (launch size)");
+            } else {
+                let size = state.output_logical_size();
+                toplevel.with_pending_state(|s| {
+                    s.bounds = Some(size);
+                    s.size = Some(size);
+                    s.states.set(xdg_toplevel::State::Maximized);
+                });
+            }
+        }
+
         let serial = toplevel.send_configure();
         log::debug!(
             "Initial configure sent: to toplevel: {:?}, serial: {serial:?}",

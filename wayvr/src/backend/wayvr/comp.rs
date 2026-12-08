@@ -100,6 +100,13 @@ pub struct Application {
     pub display_handle: DisplayHandle,
     pub redraw_requests: HashSet<ObjectId>,
     pub(super) no_server_decorations: HashSet<ObjectId>,
+    /// xdg_toplevels opened at a launch-requested size (app launcher etc.).
+    /// Maximize requests are ignored for these until they show their first
+    /// buffer, so an app's own "I was maximized" memory doesn't override it.
+    pub(super) launch_sized_toplevels: HashSet<ObjectId>,
+    /// xdg_toplevels that asked to be maximized before their first configure;
+    /// resolved when that configure is sent (`send_first_configure`).
+    pub(super) early_maximize_requests: HashSet<ObjectId>,
     pub pending_frame_callbacks: HashMap<ObjectId, Vec<wl_callback::WlCallback>>,
     pub cursor_image: CursorImageStatus,
     /// pointer that last drove the wvr_server mouse. used for DND
@@ -614,6 +621,10 @@ impl XdgShellHandler for Application {
         self.pending_icon_changes.remove(&surface.wl_surface().id());
         self.current_icons.remove(&surface.wl_surface().id());
         self.toplevel_tags.remove(&surface.xdg_toplevel().id());
+        self.launch_sized_toplevels
+            .remove(&surface.xdg_toplevel().id());
+        self.early_maximize_requests
+            .remove(&surface.xdg_toplevel().id());
         self.sessions.forget_toplevel(&surface);
         self.output.leave(surface.wl_surface());
         self.no_server_decorations
@@ -728,6 +739,19 @@ impl XdgShellHandler for Application {
 
     // If the app requests maximize, make it fill the virtual output
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let id = surface.xdg_toplevel().id();
+        if !surface.is_initial_configure_sent() {
+            // WayVR may not have set up this window yet; decided at first configure
+            self.early_maximize_requests.insert(id);
+            return;
+        }
+        if self.launch_sized_toplevels.contains(&id)
+            && Self::surface_logical_size(surface.wl_surface()).is_none()
+        {
+            log::debug!("{id:?}: ignoring maximize before first buffer (launch size)");
+            return;
+        }
+
         let size = self.output_logical_size();
 
         surface.with_pending_state(|state| {

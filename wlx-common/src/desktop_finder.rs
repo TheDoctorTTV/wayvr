@@ -54,6 +54,19 @@ const CMD_BLOCKLIST: [&str; 3] = [
 
 const CATEGORY_TYPE_BLOCKLIST: [&str; 1] = ["ConsoleOnly"];
 
+/// Chromium-based browsers (Brave, Chrome, ...) write web app shortcuts like
+/// `Exec=flatpak 'run' '--command=brave' ...`. The Desktop Entry spec only
+/// quotes with double quotes, so the parser keeps the single quotes and the
+/// command fails (flatpak: "''run'' is not a flatpak command"). Desktops run
+/// Exec through a shell-style parser that removes them; do the same for an
+/// argument wrapped in one pair of single quotes.
+fn strip_single_quotes(arg: String) -> String {
+	match arg.strip_prefix('\'').and_then(|a| a.strip_suffix('\'')) {
+		Some(inner) if !inner.contains('\'') => inner.to_string(),
+		_ => arg,
+	}
+}
+
 struct DesktopFinderParams {
 	size_preferences: Vec<&'static OsStr>,
 	icon_folders: Vec<String>,
@@ -169,7 +182,7 @@ impl DesktopFinder {
 			.parse_exec_with_uris(&[], &params.langs)
 			.into_iter()
 			.flatten()
-			.map(|x| x.into_boxed_str())
+			.map(|x| strip_single_quotes(x).into_boxed_str())
 			.collect::<Box<[_]>>();
 		if exec_argv.is_empty() {
 			log::debug!("Invalid Exec in desktop file {}, skipping", file_path);
