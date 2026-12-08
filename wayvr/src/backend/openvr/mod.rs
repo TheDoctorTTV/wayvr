@@ -39,6 +39,7 @@ use crate::{
     },
 };
 
+mod dashboard;
 pub mod helpers;
 pub mod input;
 pub mod lines;
@@ -116,6 +117,8 @@ pub fn openvr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
     }
 
     let mut overlays = OverlayWindowManager::<OpenVrOverlayData>::new(&mut app, args.headless)?;
+
+    let mut dash_tabs = dashboard::DashboardTabs::new();
 
     let mut dashboard_hidden = false;
     let mut dash_toast_shown = false;
@@ -346,6 +349,9 @@ pub fn openvr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
             );
         }
 
+        // SteamVR dashboard tabs: sync with screens + forward dashboard mouse input
+        dash_tabs.update(&mut overlays, &mut overlay_mgr, &mut app);
+
         app.hid_provider.inner.commit();
         let mut futures = GpuFutures::default();
 
@@ -354,6 +360,8 @@ pub fn openvr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         for o in overlays.values_mut() {
             o.after_input(&mut overlay_mgr, &mut app)?;
         }
+
+        dash_tabs.manage_capture(&mut overlays, &mut app)?;
 
         #[cfg(feature = "osc")]
         if let Some(ref mut sender) = app.osc_sender {
@@ -369,14 +377,24 @@ pub fn openvr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
         log::trace!("Rendering frame");
 
         for o in overlays.values_mut() {
-            if o.data.visible {
-                if !(dashboard_hidden || o.data.always_visible) {
-                    continue;
-                }
-                let ShouldRender::Should = o.should_render(&mut app)? else {
-                    continue;
-                };
-                let meta = o.config.backend.frame_meta().unwrap();
+            let in_world = o.data.visible && (dashboard_hidden || o.data.always_visible);
+            let in_dash = dash_tabs.is_active(&o.config.name);
+            if !in_world && !in_dash {
+                continue;
+            }
+
+            let should = o.should_render(&mut app)?;
+            if matches!(should, ShouldRender::Unable) {
+                continue;
+            }
+            let meta = o.config.backend.frame_meta().unwrap();
+
+            let render_world = in_world && matches!(should, ShouldRender::Should);
+            let render_dash = in_dash
+                && (matches!(should, ShouldRender::Should)
+                    || dash_tabs.needs_image(&o.config.name, meta.extent));
+
+            if render_world {
                 let tgt = RenderTarget {
                     views: smallvec![o.ensure_staging_image(&mut app, meta.extent)?],
                 };
@@ -385,10 +403,27 @@ pub fn openvr_run(args: &Args, params: RunParams) -> Result<(), BackendError> {
                 o.data.image_dirty = true;
                 futures.add(rdr.end_with_layout(wgui::gfx::ImageLayout::TransferSrc)?);
             }
+
+            if render_dash {
+                // separate image: overlays never share a texture
+                let tgt = RenderTarget {
+                    views: smallvec![dash_tabs.ensure_image(
+                        &o.config.name,
+                        &mut app,
+                        meta.extent
+                    )?],
+                };
+                let mut rdr = RenderResources::new(&app.gfx_extras.gfx_pool, tgt, &meta)?;
+                o.render(&mut app, &mut rdr)?;
+                dash_tabs.mark_rendered(&o.config.name);
+                futures.add(rdr.end_with_layout(wgui::gfx::ImageLayout::TransferSrc)?);
+            }
         }
 
         log::trace!("Rendering overlays");
         futures.wait()?;
+
+        dash_tabs.upload_textures(&mut overlay_mgr, &app.gfx);
 
         overlays.values_mut().for_each(|o| {
             if !(dashboard_hidden || o.data.always_visible) {

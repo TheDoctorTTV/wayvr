@@ -7,3 +7,4 @@
 .cargo
 scripts/translator/node_modules
 */Cargo.lock
+/pkg

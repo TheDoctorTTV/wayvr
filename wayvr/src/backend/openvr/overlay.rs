@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use glam::Vec4;
 use ovr_overlay::{
@@ -12,6 +12,34 @@ use crate::{overlays::toast::TOAST_NAME, state::AppState, windowing::window::Ove
 
 use super::helpers::Affine3AConvert;
 
+// Workaround for SteamVR 2.19.3+ vrcompositor use-after-free
+// (ValveSoftware/SteamVR-for-Linux#1078): the compositor frees an overlay's
+// shared image early and later crashes in the DestroyOverlay/unref path.
+// Instead of destroying overlays we hide them and keep the handle here,
+// keyed by overlay key, so the next overlay with the same name reuses it.
+// Only touched from the main OpenVR loop thread.
+thread_local! {
+    static SPARE_HANDLES: RefCell<HashMap<String, OverlayHandle>> = RefCell::new(HashMap::new());
+}
+
+/// Describes `image_view` for `IVROverlay::SetOverlayTexture`.
+pub(super) fn vulkan_texture_data(image_view: &ImageView, graphics: &WGfx) -> VRVulkanTextureData_t {
+    let image = image_view.image();
+    let dimensions = image.extent();
+    VRVulkanTextureData_t {
+        m_nImage: image.raw_handle(),
+        m_nFormat: graphics.raw_format(image.format()) as _,
+        m_nWidth: dimensions[0],
+        m_nHeight: dimensions[1],
+        m_nSampleCount: 1,
+        m_pDevice: graphics.raw_device_handle() as *mut _,
+        m_pPhysicalDevice: graphics.raw_physical_device_handle() as *mut _,
+        m_pInstance: graphics.raw_instance_handle() as *mut _,
+        m_pQueue: graphics.raw_graphics_queue_handle() as *mut _,
+        m_nQueueFamilyIndex: graphics.graphics_queue_family_index(),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OpenVrOverlayData {
     pub(super) handle: Option<OverlayHandle>,
@@ -22,20 +50,42 @@ pub(super) struct OpenVrOverlayData {
     pub(super) override_width: bool,
     pub(super) image_view: Option<Arc<ImageView>>,
     pub(super) image_dirty: bool,
+    /// `OverlayBackend::init` has run. Tracked separately from `handle`
+    /// because a SteamVR dashboard tab can start a screen before its WayVR
+    /// overlay was ever shown.
+    pub(super) backend_initialized: bool,
 }
 
 impl OverlayWindowData<OpenVrOverlayData> {
+    /// Runs the backend's one-time `init` (e.g. the PipeWire portal request
+    /// for screens) if nothing has run it yet.
+    pub(super) fn ensure_backend_init(&mut self, app: &mut AppState) -> anyhow::Result<()> {
+        if !self.data.backend_initialized {
+            // set first: a failing init must not be retried every frame
+            self.data.backend_initialized = true;
+            self.init(app)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn initialize(
         &mut self,
         overlay: &mut OverlayManager,
         app: &mut AppState,
     ) -> anyhow::Result<OverlayHandle> {
         let key = format!("wlx-{}", self.config.name);
-        log::debug!("Create overlay with key: {key}");
-        let handle = match overlay.create_overlay(&key, &key) {
-            Ok(handle) => handle,
-            Err(e) => {
-                panic!("Failed to create overlay: {e}");
+        let handle = if let Some(handle) = SPARE_HANDLES.with_borrow_mut(|m| m.remove(&key)) {
+            log::debug!("Reuse pooled overlay with key: {key}");
+            // the previous owner's transform/curvature/alpha are still set on it
+            self.config.dirty = true;
+            handle
+        } else {
+            log::debug!("Create overlay with key: {key}");
+            match overlay.create_overlay(&key, &key) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    panic!("Failed to create overlay: {e}");
+                }
             }
         };
         log::debug!("{}: initialize", self.config.name);
@@ -44,7 +94,7 @@ impl OverlayWindowData<OpenVrOverlayData> {
         self.data.handle = Some(handle);
         self.data.color = Vec4::ONE;
 
-        self.init(app)?;
+        self.ensure_backend_init(app)?;
 
         if self.data.width < f32::EPSILON {
             self.data.width = 1.0;
@@ -289,23 +339,11 @@ impl OverlayWindowData<OpenVrOverlayData> {
             }
         }
 
-        let format = image.format();
-        let mut texture = VRVulkanTextureData_t {
-            m_nImage: image.raw_handle(),
-            m_nFormat: graphics.raw_format(format) as _,
-            m_nWidth: dimensions[0],
-            m_nHeight: dimensions[1],
-            m_nSampleCount: 1,
-            m_pDevice: graphics.raw_device_handle() as *mut _,
-            m_pPhysicalDevice: graphics.raw_physical_device_handle() as *mut _,
-            m_pInstance: graphics.raw_instance_handle() as *mut _,
-            m_pQueue: graphics.raw_graphics_queue_handle() as *mut _,
-            m_nQueueFamilyIndex: graphics.graphics_queue_family_index(),
-        };
+        let mut texture = vulkan_texture_data(view, graphics);
         log::trace!(
             "{}: UploadTex {:?}, {}x{}, {:?}",
             self.config.name,
-            format,
+            image.format(),
             texture.m_nWidth,
             texture.m_nHeight,
             image.usage()
@@ -316,10 +354,19 @@ impl OverlayWindowData<OpenVrOverlayData> {
     }
 
     pub(super) fn destroy(&mut self, overlay: &mut OverlayManager) {
-        if let Some(handle) = self.data.handle {
-            log::debug!("{}: destroy", self.config.name);
-            if let Err(e) = overlay.destroy_overlay(handle) {
-                log::error!("{}: Failed to destroy overlay: {}", self.config.name, e);
+        // See SPARE_HANDLES: hide and pool instead of DestroyOverlay.
+        if let Some(handle) = self.data.handle.take() {
+            log::debug!("{}: destroy (pooled)", self.config.name);
+            if let Err(e) = overlay.set_visibility(handle, false) {
+                log::error!("{}: Failed to hide overlay: {}", self.config.name, e);
+            }
+            let key = format!("wlx-{}", self.config.name);
+            let previous = SPARE_HANDLES.with_borrow_mut(|m| m.insert(key, handle));
+            if let Some(previous) = previous
+                && previous != handle
+            {
+                // shouldn't happen (one key = one handle); keep the old one hidden
+                log::warn!("{}: two pooled handles for one key", self.config.name);
             }
         }
     }

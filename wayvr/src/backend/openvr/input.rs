@@ -70,6 +70,10 @@ pub(super) struct OpenVrInputSource {
 
 pub(super) struct OpenVrHandSource {
     has_pose: bool,
+    /// Pose action ("tip") relative to the raw device pose, saved while both
+    /// are available. Used to keep hand-attached overlays (the watch) moving
+    /// when SteamVR stops updating our pose action, e.g. with its dashboard open.
+    tip_offset: Option<Affine3A>,
     device: Option<TrackedDeviceIndex>,
     input_hnd: InputValueHandle,
     pose_hnd: ActionHandle,
@@ -112,6 +116,7 @@ impl OpenVrInputSource {
 
         let hands: [OpenVrHandSource; 2] = array::from_fn(|i| OpenVrHandSource {
             has_pose: false,
+            tip_offset: None,
             device: None,
             input_hnd: input_hnd[i],
             pose_hnd: pose_hnd[i],
@@ -220,9 +225,13 @@ impl OpenVrInputSource {
 
         let picking_focus = app.input_state.picking_focus;
         let mut any_tracked = false;
+        // a controller is tracked, but counts as untracked for WayVR input
+        // because the SteamVR dashboard is open
+        let mut hidden_by_dashboard = false;
 
         let delta_time = app.delta_time;
         let pointer_lerp_factor = app.session.config.pointer_lerp_factor;
+        let dashboard_visible = overlay.is_dashboard_visible();
 
         if picking_focus.is_none() {
             let should_disable_lerp = app.input_state.should_disable_lerp();
@@ -232,32 +241,56 @@ impl OpenVrInputSource {
                 let app_hand = &mut app.input_state.pointers[i];
                 app_hand.handsfree = false;
 
-                if let Some(device) = hand.device.filter(|_| !overlay.is_dashboard_visible()) {
-                    app_hand.raw_pose = devices[device.0 as usize]
-                        .mDeviceToAbsoluteTracking
-                        .to_affine();
-                    app_hand.tracked = devices[device.0 as usize].bPoseIsValid;
-                } else {
-                    app_hand.tracked = false;
+                // Raw device pose: keeps updating even while the SteamVR
+                // dashboard is open.
+                let device_pose = hand.device.and_then(|device| {
+                    let pose = &devices[device.0 as usize];
+                    pose.bPoseIsValid
+                        .then(|| pose.mDeviceToAbsoluteTracking.to_affine())
+                });
+                if let Some(device_pose) = device_pose {
+                    app_hand.raw_pose = device_pose;
                 }
+                // Untracked while the dashboard is open: hides our lasers and
+                // stops WayVR from taking pointer input (see e39085aa).
+                app_hand.tracked = device_pose.is_some() && !dashboard_visible;
                 any_tracked |= app_hand.tracked;
+                hidden_by_dashboard |= device_pose.is_some() && dashboard_visible;
 
                 hand.has_pose = false;
 
-                let _ = input
+                // SteamVR deactivates our pose action while the dashboard has
+                // input focus; it then keeps returning the last pose.
+                let tip_pose = input
                     .get_pose_action_data_relative_to_now(
                         hand.pose_hnd,
                         universe.clone(),
                         0.005,
                         INPUT_ANY,
                     )
-                    .map(|pose| {
-                        let new_pose = pose.0.pose.mDeviceToAbsoluteTracking.to_affine();
-                        let lerp_factor = (!should_disable_lerp)
-                            .then(|| (delta_time * 100.0 * pointer_lerp_factor).clamp(0.1, 1.0));
-                        Self::pointer_load_pose(app_hand, new_pose, lerp_factor);
-                        hand.has_pose = true;
-                    });
+                    .ok()
+                    .filter(|pose| pose.0.bActive && pose.0.pose.bPoseIsValid)
+                    .map(|pose| pose.0.pose.mDeviceToAbsoluteTracking.to_affine());
+
+                let new_pose = match (tip_pose, device_pose) {
+                    (Some(tip), Some(device)) => {
+                        hand.tip_offset = Some(device.inverse() * tip);
+                        Some(tip)
+                    }
+                    (Some(tip), None) => Some(tip),
+                    // fallback: device pose + last known offset to the tip
+                    (None, Some(device)) => {
+                        Some(hand.tip_offset.map_or(device, |offset| device * offset))
+                    }
+                    (None, None) => None,
+                };
+
+                if let Some(new_pose) = new_pose {
+                    let lerp_factor = (!should_disable_lerp)
+                        .then(|| (delta_time * 100.0 * pointer_lerp_factor).clamp(0.1, 1.0));
+                    Self::pointer_load_pose(app_hand, new_pose, lerp_factor);
+                    hand.has_pose = true;
+                }
 
                 app_hand.now.click = input
                     .get_digital_action_data(self.click_hnd, hand.input_hnd)
@@ -323,7 +356,10 @@ impl OpenVrInputSource {
             }
         }
 
-        if !picking_focus.is_none() || !any_tracked {
+        // Hands-free only when there really are no controllers: otherwise it
+        // would overwrite the left hand's pose (and the watch on it) with the
+        // HMD's while the dashboard is open.
+        if !picking_focus.is_none() || (!any_tracked && !hidden_by_dashboard) {
             let mode: HandsfreePointer = if picking_focus.is_none() {
                 app.session.config.handsfree_pointer
             } else {
