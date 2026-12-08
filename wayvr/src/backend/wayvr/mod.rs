@@ -521,12 +521,28 @@ impl WvrServerState {
                             .manager
                             .state
                             .has_server_side_decorations(toplevel.wl_surface());
-                        let initial_size = saved_window_size(
-                            &app.session.config,
-                            name.as_deref(),
-                            restore_on_spawn,
-                        )
-                        .map_or(fallback_size, |size| {
+                        // A process launched with an explicit resolution (app
+                        // launcher Wide/Tall etc., wayvrctl, autostart) opens its
+                        // first window at that size, not at the size saved from
+                        // an earlier run. Later windows still restore theirs.
+                        let use_launch_size = matches!(
+                            wvr_server.processes.get(process_handle),
+                            Some(Process::Managed(_))
+                        ) && !wvr_server
+                            .wm
+                            .windows
+                            .iter()
+                            .any(|(_, w)| w.process == process_handle);
+                        let saved_size = if use_launch_size {
+                            None
+                        } else {
+                            saved_window_size(
+                                &app.session.config,
+                                name.as_deref(),
+                                restore_on_spawn,
+                            )
+                        };
+                        let initial_size = saved_size.map_or(fallback_size, |size| {
                             client_size_from_overlay_size(size, ssd).clamp(min_size, max_size)
                         });
                         let initial_overlay_size = overlay_size_from_client_size(

@@ -51,3 +51,27 @@ The hands are still marked untracked while the dashboard is open, so WayVR's
 lasers stay hidden and don't take input. Hands-free pointer mode does not kick
 in during that time, because it would replace the left hand's pose with the
 headset's.
+
+## App window size on launch (WayVR compositor)
+
+Code: `wayvr/src/backend/wayvr/mod.rs` (new toplevel handling)
+
+WayVR remembers each app's last window size (`WindowSize` in
+`~/.config/wayvr/conf.d/zz-saved-state.json5`) and normally restores it when
+the app opens a window again.
+
+Exception: when a process was started with an explicit resolution (the app
+launcher's resolution + Wide/Tall/etc. choice, a pinned app, `wayvrctl`, or
+`autostart_apps`), its **first** window opens at that requested size instead of
+the saved one. Further windows of the same process still restore their saved
+size.
+
+Limits:
+
+- Windows can't be larger than WayVR's virtual display (2560×1440), so tall
+  sizes get cut down: Tall at 1440p becomes 1440×1440, Tall at 1080p becomes
+  1080×1440.
+- The size is a suggestion to the app (xdg-shell), and some apps pick their
+  own size anyway.
+- If the app is already running (e.g. Brave, then a Brave web app), the new
+  window belongs to the running process, so the saved size is used.
